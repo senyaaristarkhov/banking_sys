@@ -5,7 +5,7 @@
 - **Account numbers**: 8-character IDs, generated automatically if you don't supply one.
 - **Statuses**: `ACTIVE`, `FROZEN`, `CLOSED`, with `freeze()`, `unfreeze()` and `close()`.
 - **Currencies**: `RUB`, `USD`, `EUR`, `KZT`, `CNY`. Each account holds a single currency.
-- **Operations**: `deposit()` and `withdraw()`, validated against status, amount, balance and currency.
+- **Operations**: `deposit()` and `withdraw()`, validated against status, amount and balance (the currency is stored on the account itself).
 - **Safe output**: `get_account_info()` masks the account number and phone number, showing only the last 4 characters.
 - **Exceptions**: `AccountError` is the base class, with `AccountFrozenError`, `AccountClosedError`, `InvalidOperationError` and `InsufficientFundsError` below it.
 
