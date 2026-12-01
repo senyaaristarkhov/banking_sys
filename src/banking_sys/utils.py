@@ -1,7 +1,7 @@
 from enum import Enum
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 import uuid
 from datetime import datetime
 
@@ -32,6 +32,36 @@ class AssetType(Enum):
     ETF = "etf"
 
 
+# Default expected yearly growth rates for assets
+DEFAULT_GROWTH_RATES: dict[AssetType, Decimal] = {
+    AssetType.STOCK: Decimal("0.10"),
+    AssetType.BOND: Decimal("0.04"),
+    AssetType.ETF: Decimal("0.07"),
+}
+
+# fixed example rates: 1 unit of currency = N rubles
+RATES_TO_RUB: dict[Currency, Decimal] = {
+    Currency.RUB: Decimal("1"),
+    Currency.USD: Decimal("90"),
+    Currency.EUR: Decimal("100"),
+    Currency.KZT: Decimal("0.18"),
+    Currency.CNY: Decimal("12.5"),
+}
+
+
+CENT = Decimal("0.01")
+
+
+def to_cents(value: Decimal) -> Decimal:
+    """Round a money amount to kopecks / cents."""
+    return value.quantize(CENT, rounding=ROUND_HALF_UP)
+
+
+def convert(amount: Decimal, from_currency: Currency, to_currency: Currency) -> Decimal:
+    """Convert through RUB by the fixed rates, rounded to cents."""
+    return to_cents(amount * RATES_TO_RUB[from_currency] / RATES_TO_RUB[to_currency])
+
+
 # Domein exceptions
 class AccountError(Exception):
     """Raised when an operation is attempted on a frozen account."""
@@ -52,6 +82,19 @@ class InvalidOperationError(AccountError):
 class InsufficientFundsError(AccountError):
     """Raised when there are insufficient funds for a withdrawal."""
     pass
+
+
+def validate_amount(amount) -> Decimal:
+    """Validates a money amount and returns it normalized to Decimal.
+    Shared by accounts and transactions so the rule lives in one place."""
+    if isinstance(amount, bool) or not isinstance(amount, (int, float, Decimal)):
+        raise InvalidOperationError("Amount must be a number.")
+    amount = Decimal(str(amount))  # str() avoids float artifacts like 0.1000000000000000055
+    if not amount.is_finite():
+        raise InvalidOperationError("Amount must be a finite number.")
+    if amount <= 0:
+        raise InvalidOperationError("Amount must be positive.")
+    return amount
 
 
 
