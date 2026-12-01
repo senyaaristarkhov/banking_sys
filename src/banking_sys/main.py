@@ -1,5 +1,5 @@
 from decimal import Decimal
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Callable
 from enum import Enum
 from dataclasses import dataclass
@@ -326,6 +326,8 @@ class Bank:
         self._accounts: dict[str, AbstractAccount] = {}
         self._log: list[OperationRecord] = []
         self._now = now  # replaceable in tests to simulate night time
+        self._queue = TransactionQueue(now=now)
+        self._processor = TransactionProcessor(self, now=now)
 
     # --- journal ---
 
@@ -469,6 +471,40 @@ class Bank:
         self._record("withdraw", client.client_id, account_number, amount,
                      reason="large amount" if amount >= self.LARGE_AMOUNT else "")
 
+    # --- transfers: go through the queue and the processor ---
+
+    def transfer(self, client: Client, from_account: str, to_account: str, amount: Decimal, *,
+                 external: bool = False, currency: Currency | None = None,
+                 priority: int = 0, scheduled_at: datetime | None = None) -> Transaction:
+        """Put a transfer into the queue and return it. It is executed by process_transfers().
+        currency=None means the currency of the sender's account."""
+        self._check_client(client)
+        self._check_not_night("transfer", client, from_account, amount)
+        sender = self._get_account(client, from_account)
+        tx = Transaction(TransactionType.EXTERNAL_TRANSFER if external else TransactionType.TRANSFER,
+                         amount, currency or sender.currency, from_account, to_account,
+                         priority=priority, scheduled_at=scheduled_at, created_at=self._now())
+        self._queue.add(tx)
+        return tx
+
+    def cancel_transfer(self, client: Client, tx_id: str) -> Transaction:
+        self._check_client(client)
+        tx = self._queue.get(tx_id)
+        if tx is None:
+            raise InvalidOperationError("Transfer is not in the queue.")
+        self._get_account(client, tx.sender)  # only the owner of the sender account may cancel
+        return self._queue.cancel(tx_id)
+
+    def process_transfers(self) -> list[Transaction]:
+        """Execute every transfer that is ready now; returns the finished ones."""
+        return self._processor.run(self._queue)
+
+    def pending_transfers(self) -> list[Transaction]:
+        return self._queue.pending()
+
+    def get_transfer_log(self, errors_only: bool = False):
+        return self._processor.get_log(errors_only)
+
     
 
 
@@ -595,18 +631,15 @@ def main():
     check("client total = sum of their accounts", ranking[0][1] == bank.get_total_balance(alice))
 
 
-    print("14. Transaction queue: 5 good, 3 rejected at once, 2 retried")
+    print("14. Transfer queue: 5 good, 3 rejected at once, 2 retried")
     # a fresh bank and clients: Alice from the sections above is already blocked
-    tx_bank = Bank(now=lambda: datetime(2026, 1, 1, 12, 0))
+    clock = [datetime(2026, 1, 1, 12, 0)]  # moved by hand to reach postponed transfers
+    tx_bank = Bank(now=lambda: clock[0])
     alice = Client(name="Alice Ivanova", password="alice_pass", DOB="1990-05-10", phone_number="+79001112233", email="alice@example.com")
     bob = Client(name="Bob Smith", password="bob_pass1", DOB="1985-11-20", phone_number="+12025550123", email="bob@example.com")
     for client, password in ((alice, "alice_pass"), (bob, "bob_pass1")):
         tx_bank.add_client(client)
         tx_bank.authenticate_client(client.client_id, password)
-
-    clock = [datetime(2026, 1, 1, 12, 0)]  # shared clock of the queue and the processor, moved by hand
-    queue = TransactionQueue(now=lambda: clock[0])
-    processor = TransactionProcessor(tx_bank, now=lambda: clock[0])
 
     a_rub, a_usd = BankAccount(alice), BankAccount(alice, currency=Currency.USD)
     a_frozen, a_closed = BankAccount(alice), BankAccount(alice)
@@ -618,55 +651,64 @@ def main():
     tx_bank.freeze_account(alice, a_frozen.account_number)
     tx_bank.close_account(alice, a_closed.account_number)
 
-    T, RUB = TransactionType, Currency.RUB
-    transactions = {
+    A, B = a_rub.account_number, b_rub.account_number
+    transfers = {
         # good
-        "transfer RUB -> RUB": Transaction(T.TRANSFER, 1000, RUB, a_rub.account_number, b_rub.account_number),
-        "transfer RUB -> USD": Transaction(T.TRANSFER, 900, RUB, a_rub.account_number, a_usd.account_number),
-        "external transfer, fee": Transaction(T.EXTERNAL_TRANSFER, 2000, RUB, a_rub.account_number, "EXT-0001"),
-        "deposit, priority 10": Transaction(T.DEPOSIT, 50, Currency.USD, recipient=a_usd.account_number, priority=10),
-        "premium into overdraft": Transaction(T.TRANSFER, 500, RUB, b_premium.account_number, b_rub.account_number),
+        "RUB -> RUB": tx_bank.transfer(alice, A, B, 1000),
+        "RUB -> USD": tx_bank.transfer(alice, A, a_usd.account_number, 900),
+        "external, fee": tx_bank.transfer(alice, A, "EXT-0001", 2000, external=True),
+        "priority 10": tx_bank.transfer(alice, A, B, 300, priority=10),
+        "premium into overdraft": tx_bank.transfer(bob, b_premium.account_number, B, 500),
         # rejected at once
-        "recipient does not exist": Transaction(T.TRANSFER, 100, RUB, a_rub.account_number, "NO-SUCH-ACCOUNT"),
-        "recipient is closed": Transaction(T.TRANSFER, 100, RUB, a_rub.account_number, a_closed.account_number),
-        "sender is closed": Transaction(T.TRANSFER, 100, RUB, a_closed.account_number, b_rub.account_number),
+        "recipient does not exist": tx_bank.transfer(alice, A, "NO-SUCH-ACCOUNT", 100),
+        "recipient is closed": tx_bank.transfer(alice, A, a_closed.account_number, 100),
+        "sender is closed": tx_bank.transfer(alice, a_closed.account_number, B, 100),
         # retried
-        "not enough money": Transaction(T.TRANSFER, 50000, RUB, a_rub.account_number, b_rub.account_number),
-        "recipient is frozen": Transaction(T.TRANSFER, 100, RUB, a_rub.account_number, a_frozen.account_number),
+        "not enough money": tx_bank.transfer(alice, A, B, 50000),
+        "recipient is frozen": tx_bank.transfer(alice, A, a_frozen.account_number, 100),
     }
-    label = {tx.id: name for name, tx in transactions.items()}
-    for tx in transactions.values():
-        queue.add(tx)
+    label = {tx.id: name for name, tx in transfers.items()}
 
     round_number = 1
     while True:
-        finished = processor.run(queue)
-        print(f"  round {round_number} at {clock[0]:%H:%M}: finished {len(finished)}, left in queue {len(queue)}")
+        finished = tx_bank.process_transfers()
+        left = tx_bank.pending_transfers()
+        print(f"  round {round_number} at {clock[0]:%H:%M}: finished {len(finished)}, left in queue {len(left)}")
         if round_number == 1:
             tx_bank.unfreeze_account(alice, a_frozen.account_number)  # so the frozen-recipient transfer succeeds on retry
-        if len(queue) == 0:
+        if not left:
             break
-        clock[0] = min(tx.scheduled_at for tx in queue.pending())  # jump to the next postponed transaction
+        clock[0] = min(tx.scheduled_at for tx in left)  # jump to the next postponed transfer
         round_number += 1
 
     print("  Final statuses:")
-    for name, tx in transactions.items():
+    for name, tx in transfers.items():
         reason = f" [{tx.failure_reason}]" if tx.failure_reason else ""
         print(f"    {tx.status.value:9} attempts={tx.attempts}  {name}{reason}")
 
     print("  Processing log:")
-    for entry in processor.get_log():
+    for entry in tx_bank.get_transfer_log():
         reason = f" - {entry.reason}" if entry.reason else ""
         print(f"    {entry.time:%H:%M}  {entry.event:9} attempt {entry.attempt}  {label[entry.tx_id]}{reason}")
 
-    statuses = [tx.status for tx in transactions.values()]
+    statuses = [tx.status for tx in transfers.values()]
     check("6 completed (5 good + frozen one after retry)", statuses.count(TransactionStatus.COMPLETED) == 6)
     check("4 failed (3 at once + not enough money after retries)", statuses.count(TransactionStatus.FAILED) == 4)
-    check("priority deposit was processed first", processor.get_log()[0].tx_id == transactions["deposit, priority 10"].id)
-    check("RUB -> USD converted: 900 / 90 + 50 = 60 USD", a_usd.get_balance() == 60)
-    check("external fee is 50 RUB minimum", transactions["external transfer, fee"].fee == 50)
-    check("sender paid: 10000 - 1000 - 900 - 2050 - 100 = 5950", a_rub.get_balance() == 5950)
+    check("priority transfer was processed first", tx_bank.get_transfer_log()[0].tx_id == transfers["priority 10"].id)
+    check("RUB -> USD converted: 900 / 90 = 10 USD", a_usd.get_balance() == 10)
+    check("external fee is 50 RUB minimum", transfers["external, fee"].fee == 50)
+    check("sender paid: 10000 - 1000 - 900 - 2050 - 300 - 100 = 5650", a_rub.get_balance() == 5650)
     check("premium went into the red (500 + own fee 10)", b_premium.get_balance() == -510)
+
+    print("15. Transfers and client blocking")
+    expect_error("transfer from someone else's account", lambda: tx_bank.transfer(bob, A, B, 10))
+    queued = tx_bank.transfer(alice, A, B, 10, scheduled_at=clock[0] + timedelta(hours=1))
+    alice.client_status = ClientStatus.BLOCKED  # blocked while the transfer waits in the queue
+    expect_error("blocked client creates a transfer", lambda: tx_bank.transfer(alice, A, B, 10))
+    clock[0] += timedelta(hours=1)
+    tx_bank.process_transfers()
+    check("transfer queued before the block fails at execution", queued.status is TransactionStatus.FAILED)
+    check("money stayed on the account", a_rub.get_balance() == 5650)
 
 if __name__ == "__main__":
     main()

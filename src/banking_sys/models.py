@@ -10,8 +10,6 @@ from utils import AccountError, AccountFrozenError, Currency, InsufficientFundsE
 
 
 class TransactionType(Enum):
-    DEPOSIT = "deposit"
-    WITHDRAW = "withdraw"
     TRANSFER = "transfer"                    # between accounts of this bank
     EXTERNAL_TRANSFER = "external_transfer"  # to an account outside the bank, charged with a fee
 
@@ -40,7 +38,7 @@ _ALLOWED_TRANSITIONS: dict[TransactionStatus, set[TransactionStatus]] = {
 
 class Transaction:
     def __init__(self, type: TransactionType, amount: Decimal, currency: Currency,
-                 sender: str | None = None, recipient: str | None = None,
+                 sender: str, recipient: str,
                  priority: int = 0, scheduled_at: datetime | None = None,
                  created_at: datetime | None = None):
         """sender / recipient are account numbers; priority: bigger is processed earlier;
@@ -64,13 +62,10 @@ class Transaction:
         self._processed_at: datetime | None = None
 
     def _validate_route(self):
-        needs_sender = self._type is not TransactionType.DEPOSIT
-        needs_recipient = self._type is not TransactionType.WITHDRAW
-        if needs_sender != (self._sender is not None):
-            raise InvalidOperationError(f"{self._type.value}: sender is {'required' if needs_sender else 'not allowed'}.")
-        if needs_recipient != (self._recipient is not None):
-            raise InvalidOperationError(f"{self._type.value}: recipient is {'required' if needs_recipient else 'not allowed'}.")
-        if self._sender is not None and self._sender == self._recipient:
+        for account_number in (self._sender, self._recipient):
+            if not isinstance(account_number, str) or not account_number:
+                raise InvalidOperationError("Sender and recipient must be account numbers.")
+        if self._sender == self._recipient:
             raise InvalidOperationError("Sender and recipient must be different accounts.")
 
     # --- read-only data ---
@@ -92,11 +87,11 @@ class Transaction:
         return self._currency
 
     @property
-    def sender(self) -> str | None:
+    def sender(self) -> str:
         return self._sender
 
     @property
-    def recipient(self) -> str | None:
+    def recipient(self) -> str:
         return self._recipient
 
     @property
@@ -188,7 +183,7 @@ class Transaction:
 
 
     def __str__(self):
-        route = f"{self._sender or '-'} -> {self._recipient or '-'}"
+        route = f"{self._sender} -> {self._recipient}"
         fee = f" (+fee {self._fee})" if self._fee else ""
         reason = f" [{self._failure_reason}]" if self._failure_reason else ""
         return (f"Tx {self._id[:8]} {self._type.value} {self._amount} {self._currency.value}{fee} "
@@ -300,7 +295,7 @@ class TransactionProcessor:
             if tx.attempts >= self._max_attempts:
                 self._fail(tx, f"gave up after {tx.attempts} attempts: {e}")
             else:
-                tx.retry_later(self._now() + self.RETRY_DELAY * (2 ** tx.attempts))
+                tx.retry_later(self._now() + self.RETRY_DELAY * (2 ** (tx.attempts-1)))
                 self._write_log(tx, "postponed", str(e))
         except AccountError as e:
             self._fail(tx, str(e))
@@ -309,10 +304,12 @@ class TransactionProcessor:
             self._write_log(tx, "completed")
 
     def _execute(self, tx: Transaction):
-        sender = self._get_account(tx.sender) if tx.sender else None
+        sender = self._get_account(tx.sender)
+        # checked again at execution: the client may have been blocked while the transfer waited in the queue
+        if sender.client.is_blocked():
+            raise InvalidOperationError("Client is blocked.")
         # an external recipient is outside the bank: money just leaves
-        recipient = (self._get_account(tx.recipient)
-                     if tx.recipient and tx.type is not TransactionType.EXTERNAL_TRANSFER else None)
+        recipient = None if tx.type is TransactionType.EXTERNAL_TRANSFER else self._get_account(tx.recipient)
 
         # the sender is checked by its own withdraw(), which runs first; the recipient must be checked
         # before money moves, otherwise a frozen recipient would leave the money withdrawn but not delivered
@@ -322,8 +319,7 @@ class TransactionProcessor:
         tx.set_fee(self._calculate_fee(tx))
 
         # withdraw() of each account type decides whether it may go into the red (only premium can)
-        if sender is not None:
-            sender.withdraw(convert(tx.total_debit, tx.currency, sender.currency))
+        sender.withdraw(convert(tx.total_debit, tx.currency, sender.currency))
         if recipient is not None:
             recipient.deposit(convert(tx.amount, tx.currency, recipient.currency))
 
