@@ -6,7 +6,7 @@ from enum import Enum
 from typing import Callable
 from uuid import uuid4
 
-from utils import AccountError, AccountFrozenError, Currency, InsufficientFundsError, InvalidOperationError, convert, to_cents, validate_amount
+from utils import AccountError, AccountFrozenError, Currency, InsufficientFundsError, InvalidOperationError, convert, to_cents, validate_amount, is_night, night_end, AuditLog, ImportanceLevels, RiskLevel, is_night_attempt
 
 
 class TransactionType(Enum):
@@ -178,6 +178,13 @@ class Transaction:
         self._move_to(TransactionStatus.SCHEDULED if at else TransactionStatus.PENDING)
         self._scheduled_at = at
 
+    def postpone(self, at: datetime):
+        """Return to the queue without being executed (e.g. the night ban).
+        Unlike retry_later() this is not a failed attempt, so start() is undone in the counter."""
+        self._move_to(TransactionStatus.SCHEDULED)
+        self._scheduled_at = at
+        self._attempts -= 1
+
     def cancel(self):
         self._move_to(TransactionStatus.CANCELLED)
 
@@ -252,13 +259,54 @@ class TransactionQueue:
         return len(self._queued)
 
 
-@dataclass
-class ProcessingLogEntry:
-    time: datetime
-    tx_id: str
-    event: str          # "completed", "failed", "postponed"
-    attempt: int
-    reason: str = ""
+@dataclass(frozen=True)
+class RiskAssessment:
+    level: RiskLevel
+    reasons: tuple[str, ...] = ()   # names of the rules that fired
+
+
+class RiskAnalyzer:
+    """Scores a transfer by rules; the history comes from the audit journal.
+    Only scores: what to do with the result is decided by the processor."""
+    LARGE_AMOUNT_RUB = Decimal("100000")
+    FREQUENT_LIMIT = 5                      # more than 5 transfers ...
+    FREQUENT_WINDOW = timedelta(hours=1)    # ... within an hour
+    NEW_ACCOUNT_AGE = timedelta(days=1)     # an account opened less than a day ago is new
+    NIGHT_LOOKBACK = timedelta(days=1)      # night attempts during the last day count
+
+    def __init__(self, audit: AuditLog):
+        self._audit = audit
+
+    def assess(self, tx: Transaction, client_id: str | None, now: datetime) -> RiskAssessment:
+        rules = {
+            "large amount": self._is_large(tx),
+            "frequent transfers": self._is_frequent(client_id, now),
+            "new recipient account": self._is_new_recipient(tx, now),
+            "night attempts": self._had_night_attempts(client_id, now),
+        }
+        reasons = tuple(name for name, fired in rules.items() if fired)
+        # 0 rules -> LOW, 1 -> MEDIUM, 2 or more -> HIGH
+        level = (RiskLevel.LOW, RiskLevel.MEDIUM, RiskLevel.HIGH)[min(len(reasons), 2)]
+        return RiskAssessment(level, reasons)
+
+    def _is_large(self, tx: Transaction) -> bool:
+        return convert(tx.amount, tx.currency, Currency.RUB) >= self.LARGE_AMOUNT_RUB
+
+    def _is_frequent(self, client_id, now: datetime) -> bool:
+        created = [e for e in self._audit.filter_by_action("TRANSFER_CREATED")
+                   if e.client_id == client_id and now - self.FREQUENT_WINDOW < e.timestamp <= now]
+        return len(created) > self.FREQUENT_LIMIT
+
+    def _is_new_recipient(self, tx: Transaction, now: datetime) -> bool:
+        # the opening time is known only for accounts of this bank, so an external account is never "new"
+        if tx.type is TransactionType.EXTERNAL_TRANSFER:
+            return False
+        return any(e.account_number == tx.recipient and now - e.timestamp < self.NEW_ACCOUNT_AGE
+                   for e in self._audit.filter_by_action("OPEN_ACCOUNT"))
+
+    def _had_night_attempts(self, client_id, now: datetime) -> bool:
+        return any(e.client_id == client_id and is_night_attempt(e) and now - e.timestamp < self.NIGHT_LOOKBACK
+                   for e in self._audit.events)
 
 
 class TransactionProcessor:
@@ -267,15 +315,31 @@ class TransactionProcessor:
     RETRY_DELAY = timedelta(hours=1)
     # errors that may go away by themselves (money topped up, account unfrozen); the rest fail at once
     RETRYABLE_ERRORS = (InsufficientFundsError, AccountFrozenError)
+    # processing event -> (audit action, level, success).
+    # postponed is not a success: the transfer is not done yet, and the next attempt may still fail;
+    # NOTICE, not WARNING: moving to the morning or retrying later is a normal situation
+    LOG_EVENTS = {
+        "completed": ("TRANSFER_COMPLETED", ImportanceLevels.INFO, True),
+        "postponed": ("TRANSFER_POSTPONED", ImportanceLevels.NOTICE, False),
+        "failed": ("TRANSFER_FAILED", ImportanceLevels.WARNING, False),
+        "blocked": ("TRANSFER_BLOCKED", ImportanceLevels.CRITICAL, False),
+    }
+    # a risky transfer is logged at least at this level
+    RISK_IMPORTANCE = {
+        RiskLevel.LOW: ImportanceLevels.INFO,
+        RiskLevel.MEDIUM: ImportanceLevels.WARNING,
+        RiskLevel.HIGH: ImportanceLevels.CRITICAL,
+    }
 
-    def __init__(self, bank, now: Callable[[], datetime] = datetime.now, max_attempts: int = 3):
+    def __init__(self, bank, now: Callable[[], datetime] = datetime.now, max_attempts: int = 3,
+                 audit: AuditLog | None = None, risk_analyzer: RiskAnalyzer | None = None):
+        """audit: the journal to write to; the bank passes its own, so bank and transfer events are in one place.
+        risk_analyzer: by default reads the same journal."""
         self._bank = bank
         self._now = now
         self._max_attempts = max_attempts
-        self._log: list[ProcessingLogEntry] = []
-
-    def get_log(self, errors_only: bool = False) -> list[ProcessingLogEntry]:
-        return [e for e in self._log if not errors_only or e.event != "completed"]
+        self._audit = audit if audit is not None else AuditLog()
+        self._risk = risk_analyzer if risk_analyzer is not None else RiskAnalyzer(self._audit)
 
     def run(self, queue: TransactionQueue) -> list[Transaction]:
         """Process all ready transactions; return those that are finished. Postponed ones go back to the queue."""
@@ -289,19 +353,33 @@ class TransactionProcessor:
         return finished
 
     def process(self, tx: Transaction):
+        # checked at execution, not only when queued: a transfer created in the evening
+        # may come due at night. It is moved to the morning, not rejected: the client did nothing at night.
+        now = self._now()
+        if is_night(now):
+            tx.postpone(night_end(now))
+            self._write_log(tx, "postponed", "night ban: operations are not allowed from 00:00 to 05:00")
+            return
+        risk = self._risk.assess(tx, self._client_id(tx), now)
+        if risk.level is RiskLevel.HIGH:
+            # blocked, not retried: the next attempt would be just as risky
+            reason = "blocked by risk analyzer: " + ", ".join(risk.reasons)
+            tx.fail(reason, self._now())
+            self._write_log(tx, "blocked", reason, risk)
+            return
         try:
             self._execute(tx)
         except self.RETRYABLE_ERRORS as e:
             if tx.attempts >= self._max_attempts:
-                self._fail(tx, f"gave up after {tx.attempts} attempts: {e}")
+                self._fail(tx, f"gave up after {tx.attempts} attempts: {e}", risk)
             else:
                 tx.retry_later(self._now() + self.RETRY_DELAY * (2 ** (tx.attempts-1)))
-                self._write_log(tx, "postponed", str(e))
+                self._write_log(tx, "postponed", str(e), risk)
         except AccountError as e:
-            self._fail(tx, str(e))
+            self._fail(tx, str(e), risk)
         else:
             tx.complete(self._now())
-            self._write_log(tx, "completed")
+            self._write_log(tx, "completed", risk=risk)
 
     def _execute(self, tx: Transaction):
         sender = self._get_account(tx.sender)
@@ -318,10 +396,28 @@ class TransactionProcessor:
 
         tx.set_fee(self._calculate_fee(tx))
 
-        # withdraw() of each account type decides whether it may go into the red (only premium can)
-        sender.withdraw(convert(tx.total_debit, tx.currency, sender.currency))
+        # 1. compute and validate both sides before any money moves: conversion rounds to cents,
+        #    so a tiny amount may turn into 0.00 for one of the accounts
+        debit = convert(tx.total_debit, tx.currency, sender.currency)
+        credit = convert(tx.amount, tx.currency, recipient.currency) if recipient is not None else None
+        if debit <= 0:
+            raise InvalidOperationError(f"Amount {tx.total_debit} {tx.currency.value} is 0 "
+                                      f"after conversion to {sender.currency.value}.")
+        if credit is not None and credit <= 0:
+            raise InvalidOperationError(f"Amount {tx.amount} {tx.currency.value} is 0 "
+                                      f"after conversion to {recipient.currency.value}.")
+
+        # 2. withdraw() of each account type decides whether it may go into the red (only premium can)
+        balance_before = sender.get_balance()  # snapshot: withdraw() may also take the account's own fee
+        sender.withdraw(debit)
+
+        # 3. safety net: if the deposit still fails for a reason not caught above, give the money back
         if recipient is not None:
-            recipient.deposit(convert(tx.amount, tx.currency, recipient.currency))
+            try:
+                recipient.deposit(credit)
+            except Exception:
+                sender._restore_balance(balance_before)
+                raise
 
     def _get_account(self, account_number: str):
         account = self._bank.find_account(account_number)
@@ -336,9 +432,21 @@ class TransactionProcessor:
         fee = to_cents(tx.amount * self.EXTERNAL_FEE_RATE)
         return max(fee, min_fee)
 
-    def _fail(self, tx: Transaction, reason: str):
+    def _fail(self, tx: Transaction, reason: str, risk: RiskAssessment | None = None):
         tx.fail(reason, self._now())
-        self._write_log(tx, "failed", reason)
+        self._write_log(tx, "failed", reason, risk)
 
-    def _write_log(self, tx: Transaction, event: str, reason: str = ""):
-        self._log.append(ProcessingLogEntry(self._now(), tx.id, event, tx.attempts, reason))
+    def _client_id(self, tx: Transaction) -> str | None:
+        sender = self._bank.find_account(tx.sender)
+        return sender.client.client_id if sender is not None else None
+
+    def _write_log(self, tx: Transaction, event: str, reason: str = "", risk: RiskAssessment | None = None):
+        action, level, success = self.LOG_EVENTS[event]
+        if risk is not None:
+            level = max(level, self.RISK_IMPORTANCE[risk.level])
+        self._audit.log(action, level, message=reason, client_id=self._client_id(tx),
+                        account_number=tx.sender, counterparty_account=tx.recipient,
+                        amount=tx.amount, currency=tx.currency, fee=tx.fee, tx_id=tx.id, attempt=tx.attempts,
+                        risk_level=risk.level if risk is not None else None,
+                        risk_reasons=risk.reasons if risk is not None else (),
+                        success=success, timestamp=self._now())

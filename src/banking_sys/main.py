@@ -4,8 +4,7 @@ from typing import Callable
 from enum import Enum
 from dataclasses import dataclass
 from models import Transaction, TransactionQueue, TransactionProcessor, TransactionStatus, TransactionType
-from utils import AccountError, InvalidOperationError, InsufficientFundsError, AccountFrozenError, AccountClosedError, Client, Currency, AccountStatus, AssetType, ClientStatus, AbstractAccount, DEFAULT_GROWTH_RATES, validate_amount, convert
-
+from utils import AccountError, InvalidOperationError, InsufficientFundsError, AccountFrozenError, AccountClosedError, Client, Currency, AccountStatus, AssetType, ClientStatus, AbstractAccount, DEFAULT_GROWTH_RATES, validate_amount, convert, to_asset_type, is_night, AuditEvent, AuditLog, ImportanceLevels, RiskLevel, AuditReport
 
 
 class BankAccount(AbstractAccount):
@@ -95,6 +94,12 @@ class BankAccount(AbstractAccount):
         }
     def get_balance(self):
         return self._balance
+
+    def _restore_balance(self, balance: Decimal):
+        """Compensation only: put the balance back to a snapshot taken before a failed transfer.
+        Bypasses status checks on purpose: a rollback must succeed even if the account
+        was frozen in between. Not for regular operations."""
+        self._balance = balance
 
     @property
     def currency(self) -> Currency:
@@ -251,12 +256,10 @@ class InvestmentAccount(BankAccount):
         # withdraw() inherited from BankAccount relies on this, so invested money can't be withdrawn
         return self._balance - self.invested_balance
 
-    def invest(self, asset_type: AssetType, amount):
+    def invest(self, asset_type: AssetType | str, amount):
         self.account_freezed_or_closed_check()
         amount = validate_amount(amount)
-
-        if not isinstance(asset_type, AssetType):
-            raise InvalidOperationError(f"Invalid asset type: {asset_type}.")
+        asset_type = to_asset_type(asset_type)
 
         if self.available_balance() < amount:
             raise InsufficientFundsError("Insufficient funds for investment.")
@@ -270,14 +273,23 @@ class InvestmentAccount(BankAccount):
     def withdraw(self, amount):
         return super().withdraw(amount)
 
-    def project_yearly_growth(self, growth_rates: dict[AssetType, Decimal] = DEFAULT_GROWTH_RATES) -> Decimal:
-        """Expected portfolio growth in a year. Assets without a rate in growth_rates grow by 0."""
-        total_growth = Decimal("0")
-        for asset_type, amount in self._assets.items():
-            rate = growth_rates.get(asset_type, 0)
+    def project_yearly_growth(self, growth_rates: dict[AssetType | str, Decimal] = DEFAULT_GROWTH_RATES) -> Decimal:
+        """Expected portfolio growth in a year.
+        Keys may be AssetType or official names ("stocks", "bonds", "etf"); an unknown key is an error.
+        Assets without a rate in growth_rates grow by 0."""
+        # normalize all keys first, so that "stocks" and AssetType.STOCK can't both be counted
+        rates: dict[AssetType, Decimal] = {}
+        for key, rate in growth_rates.items():
+            asset_type = to_asset_type(key)
+            if asset_type in rates:
+                raise InvalidOperationError(f"Growth rate for {asset_type.value} is given twice.")
             if isinstance(rate, bool) or not isinstance(rate, (int, float, Decimal)):
                 raise InvalidOperationError(f"Growth rate for {asset_type.value} must be a number.")
-            total_growth += amount * Decimal(str(rate))
+            rates[asset_type] = Decimal(str(rate))
+
+        total_growth = Decimal("0")
+        for asset_type, rate in rates.items():
+            total_growth += self._assets.get(asset_type, Decimal("0")) * rate
         return total_growth
 
     def close(self):
@@ -304,39 +316,39 @@ class InvestmentAccount(BankAccount):
         )
 
 
-
-@dataclass
-class OperationRecord:
-    time: datetime
-    operation: str
-    client_id: str | None
-    account_number: str | None = None
-    amount: Decimal | None = None
-    success: bool = True
-    suspicious: bool = False
-    reason: str = ""
-
-
 class Bank:
     LARGE_AMOUNT = Decimal("100000")
-    NIGHT_END_HOUR = 5  # operations are forbidden from 00:00 to 05:00
 
     def __init__(self, now: Callable[[], datetime] = datetime.now):
         self._clients: dict[str, Client] = {}
         self._accounts: dict[str, AbstractAccount] = {}
-        self._log: list[OperationRecord] = []
+        self._log = AuditLog()  # one journal for the bank and the transfer processor
         self._now = now  # replaceable in tests to simulate night time
         self._queue = TransactionQueue(now=now)
-        self._processor = TransactionProcessor(self, now=now)
+        self._processor = TransactionProcessor(self, now=now, audit=self._log)
 
     # --- journal ---
 
-    def _record(self, operation, client_id, account_number=None, amount=None, success=True, reason=""):
-        self._log.append(OperationRecord(self._now(), operation, client_id, account_number,
-                                         amount, success, suspicious=bool(reason), reason=reason))
+    def _record(self, operation, client_id, account_number=None, amount=None, success=True, reason="", *,
+                level=None, counterparty_account=None, currency=None, tx_id=None):
+        """A record with a reason is suspicious (WARNING), a plain one is INFO, unless level is given.
+        The time comes from the bank's clock, so tests can move it."""
+        if level is None:
+            level = ImportanceLevels.WARNING if reason else ImportanceLevels.INFO
+        self._log.log(operation, level, message=reason, client_id=client_id,
+                      account_number=account_number, counterparty_account=counterparty_account,
+                      amount=amount, currency=currency, tx_id=tx_id, success=success,
+                      timestamp=self._now())
 
-    def get_log(self, suspicious_only: bool = False) -> list[OperationRecord]:
-        return [r for r in self._log if r.suspicious or not suspicious_only]
+    @property
+    def audit_log(self) -> AuditLog:
+        return self._log
+
+    def get_log(self, suspicious_only: bool = False) -> list[AuditEvent]:
+        """All events, or only suspicious ones (WARNING and above)."""
+        if suspicious_only:
+            return self._log.filter_by_level(ImportanceLevels.WARNING)
+        return list(self._log.events)
 
     # --- checks ---
 
@@ -349,12 +361,14 @@ class Bank:
             raise InvalidOperationError("Client is not authenticated.")
 
     def is_night(self) -> bool:
-        return self._now().hour < self.NIGHT_END_HOUR
+        return is_night(self._now())
 
-    def _check_not_night(self, operation, client, account_number=None, amount=None):
+    def _check_not_night(self, operation, client, account_number=None, amount=None, *, counterparty_account=None):
         if self.is_night():
-            self._record(operation, client.client_id, account_number, amount,
-                         success=False, reason="operation at night")
+            # "_rejected": refused before anything was done, e.g. TRANSFER_REJECTED for a transfer
+            # that never got into the queue
+            self._record(f"{operation}_rejected", client.client_id, account_number, amount,
+                         success=False, reason="operation at night", counterparty_account=counterparty_account)
             raise InvalidOperationError("Operations are not allowed from 00:00 to 05:00.")
 
     def _get_account(self, client: Client, account_number: str) -> AbstractAccount:
@@ -377,6 +391,12 @@ class Bank:
         self._clients[client.client_id] = client
         self._record("add_client", client.client_id)
 
+    def register_client(self, name: str, password: str, DOB: str, phone_number: str, email: str) -> Client:
+        """Create a client and add it to the bank in one step; returns the new client."""
+        client = Client(name=name, password=password, DOB=DOB, phone_number=phone_number, email=email)
+        self.add_client(client)
+        return client
+
     def authenticate_client(self, client_id: str, password: str) -> bool:
         client = self._clients.get(client_id)
         if client is None:
@@ -393,6 +413,8 @@ class Bank:
         self._record("login", client_id, success=False, reason="wrong password")
         if client.wrong_password_attempts >= 3:
             client.client_status = ClientStatus.BLOCKED
+            self._record("client_blocked", client_id, reason="3 wrong passwords in a row",
+                         level=ImportanceLevels.CRITICAL)
         return False
 
     # --- accounts ---
@@ -407,6 +429,14 @@ class Bank:
         client.add_account_number(account.account_number)  # may raise: bank is not touched yet
         self._accounts[account.account_number] = account
         self._record("open_account", client.client_id, account.account_number)
+
+    def create_account(self, client: Client, account_type: type[BankAccount] = BankAccount, *,
+                       currency: Currency = Currency.RUB, **options) -> BankAccount:
+        """Create an account of the given type for the client and open it in the bank; returns the account.
+        options go to the account's constructor (e.g. interest_rate, overdraft_limit)."""
+        account = account_type(client, currency=currency, **options)
+        self.open_account(client, account)  # all the checks (client, night ban) are made here
+        return account
 
     def close_account(self, client: Client, account_number: str):
         self._check_client(client)
@@ -479,12 +509,14 @@ class Bank:
         """Put a transfer into the queue and return it. It is executed by process_transfers().
         currency=None means the currency of the sender's account."""
         self._check_client(client)
-        self._check_not_night("transfer", client, from_account, amount)
+        self._check_not_night("transfer", client, from_account, amount, counterparty_account=to_account)
         sender = self._get_account(client, from_account)
         tx = Transaction(TransactionType.EXTERNAL_TRANSFER if external else TransactionType.TRANSFER,
                          amount, currency or sender.currency, from_account, to_account,
                          priority=priority, scheduled_at=scheduled_at, created_at=self._now())
         self._queue.add(tx)
+        self._record("transfer_created", client.client_id, from_account, tx.amount,
+                     counterparty_account=to_account, currency=tx.currency, tx_id=tx.id)
         return tx
 
     def cancel_transfer(self, client: Client, tx_id: str) -> Transaction:
@@ -502,10 +534,13 @@ class Bank:
     def pending_transfers(self) -> list[Transaction]:
         return self._queue.pending()
 
-    def get_transfer_log(self, errors_only: bool = False):
-        return self._processor.get_log(errors_only)
+    def get_transfer_log(self, errors_only: bool = False) -> list[AuditEvent]:
+        """Every transfer event; errors_only: only the unsuccessful ones."""
+        return [e for e in self._log.filter_by_action("TRANSFER") if not errors_only or not e.success]
 
-    
+
+
+
 
 
 def expect_error(description, action):
@@ -522,193 +557,138 @@ def check(description, condition):
 
 
 def main():
-    bank = Bank(now=lambda: datetime(2026, 1, 1, 12, 0))  # fixed daytime, so the night ban doesn't interfere
+    clock = [datetime(2026, 1, 1, 10, 0)]  # moved by hand: risk rules depend on time
+    bank = Bank(now=lambda: clock[0])
 
-    print("1. Creating clients")
-    alice = Client(name="Alice Ivanova", password="alice_pass", DOB="1990-05-10", phone_number="+79001112233", email="alice@example.com")
-    bob = Client(name="Bob Smith", password="bob_pass1", DOB="1985-11-20", phone_number="+12025550123", email="bob@example.com")
-    bank.add_client(alice)
-    bank.add_client(bob)
-    print(f"  created {alice.name} ({alice.client_id}) and {bob.name} ({bob.client_id})")
-
-    expect_error("client younger than 18", lambda: Client(name="Kid", password="kid_pass1", DOB="2015-01-01", phone_number="+79000000001", email="kid@example.com"))
-    expect_error("birth date in the future", lambda: Client(name="Future", password="future_pass", DOB="2100-01-01", phone_number="+79000000002", email="future@example.com"))
-    expect_error("wrong date format", lambda: Client(name="Typo", password="typo_pass1", DOB="10.05.1990", phone_number="+79000000003", email="typo@example.com"))
-
-    print("2. Opening 3 accounts per client (Alice in RUB, Bob in USD)")
-    accounts = {}
-    for client, password, currency in ((alice, "alice_pass", Currency.RUB), (bob, "bob_pass1", Currency.USD)):
-        bank.authenticate_client(client.client_id, password)  # opening accounts requires login
-        accounts[client] = [BankAccount(client, currency=currency),
-                            SavingsAccount(client, currency=currency),
-                            PremiumAccount(client, currency=currency)]
-        for account in accounts[client]:
-            bank.open_account(client, account)
-        client.checkout()  # log out, so the next step runs without authentication
-        print(f"  {client.name}: {[str(a) for a in bank.search_accounts(client.client_id)]}")
-
-    alice_acc = accounts[alice][0].account_number
-    bob_acc = accounts[bob][0].account_number
-
-    print("3. Freezing without authentication")
-    expect_error("Alice freezes without login", lambda: bank.freeze_account(alice, alice_acc))
-    expect_error("Bob freezes without login", lambda: bank.freeze_account(bob, bob_acc))
-
-    print("4. Authentication")
-    print(f"  Alice, correct password: {bank.authenticate_client(alice.client_id, 'alice_pass')}")
-    for attempt in range(1, 4):
-        print(f"  Bob, wrong password, attempt {attempt}: {bank.authenticate_client(bob.client_id, 'wrong')}")
-    print(f"  Bob is blocked: {bob.is_blocked()}")
-
-    print("5. Actions by the blocked client")
-    expect_error("blocked Bob logs in with the correct password", lambda: bank.authenticate_client(bob.client_id, "bob_pass1"))
-    expect_error("blocked Bob deposits", lambda: bank.deposit(bob, bob_acc, Decimal("100")))
-    expect_error("blocked Bob freezes", lambda: bank.freeze_account(bob, bob_acc))
-
-    print("6. Freezing Alice's account")
-    bank.freeze_account(alice, alice_acc)
-    print(f"  {accounts[alice][0]}")
-
-    print("7. Actions with the frozen account")
-    expect_error("deposit to a frozen account", lambda: bank.deposit(alice, alice_acc, Decimal("500")))
-    expect_error("withdraw from a frozen account", lambda: bank.withdraw(alice, alice_acc, Decimal("100")))
-
-    print("8. Unfreezing and operations")
-    bank.unfreeze_account(alice, alice_acc)
-    bank.deposit(alice, alice_acc, Decimal("500"))
-    bank.withdraw(alice, alice_acc, Decimal("200"))
-    print(f"  {accounts[alice][0]}")
-
-    print("9. Journal: suspicious records")
-    for r in bank.get_log(suspicious_only=True):
-        print(f"  {r.time:%H:%M} {r.operation} client={r.client_id} reason={r.reason}")
-    print(f"  total records in the journal: {len(bank.get_log())}")
-    print(f"  total bank balance: {bank.get_total_balance()} RUB")
-
-    print("10. Amount normalization")
-    acc = accounts[alice][1]  # Alice's savings account
-    acc.deposit(0.1)
-    acc.deposit(0.2)
-    check("float deposits are stored as exact Decimal (0.1 + 0.2 = 0.3)",
-          acc.get_balance() == Decimal("0.3") and isinstance(acc.get_balance(), Decimal))
-    expect_error("deposit a string", lambda: acc.deposit("100"))
-    expect_error("deposit a negative amount", lambda: acc.deposit(-5))
-
-    print("11. Investment account")
-    inv = InvestmentAccount(alice)
-    bank.open_account(alice, inv)
-    bank.deposit(alice, inv.account_number, Decimal("10000"))
-    total_before = bank.get_total_balance()
-    inv.invest(AssetType.STOCK, 3000.5)  # float is accepted and normalized to Decimal
-    inv.invest(AssetType.BOND, Decimal("2000"))
-    print(f"  {inv}, available: {inv.available_balance()}")
-    check("invest does not change the account balance", inv.get_balance() == Decimal("10000"))
-    check("invest reduces the available balance", inv.available_balance() == Decimal("4999.5"))
-    check("bank total balance is unchanged after invest", bank.get_total_balance() == total_before)
-    # 3000.5 * 0.10 + 2000 * 0.04 = 300.05 + 80 = 380.05
-    check("yearly growth with default rates = 380.05",
-          inv.project_yearly_growth(DEFAULT_GROWTH_RATES) == Decimal("380.05"))
-    check("asset without a rate grows by 0",
-          inv.project_yearly_growth({AssetType.STOCK: Decimal("0.10")}) == Decimal("300.05"))
-    expect_error("invest into unknown asset type", lambda: inv.invest("gold", Decimal("100")))
-    expect_error("invest more than available", lambda: inv.invest(AssetType.ETF, Decimal("5000")))
-    expect_error("withdraw invested money", lambda: bank.withdraw(alice, inv.account_number, Decimal("6000")))
-    expect_error("close account with assets", lambda: inv.close())
-
-    print("12. Night ban for freezing")
-    night_bank = Bank(now=lambda: datetime(2026, 1, 1, 3, 0))
-    night_bank._clients[alice.client_id] = alice
-    night_bank._accounts[alice_acc] = accounts[alice][0]
-    expect_error("freeze account at 03:00", lambda: night_bank.freeze_account(alice, alice_acc))
-    check("night attempt is logged as suspicious",
-          night_bank.get_log(suspicious_only=True)[-1].operation == "freeze_account")
-
-    print("13. Clients ranking by total balance in RUB")
-    ranking = bank.get_clients_ranking()
-    for place, (client, total) in enumerate(ranking, start=1):
-        print(f"  {place}. {client.name}: {total} RUB")
-    check("richest client is first", [c for c, _ in ranking] == [alice, bob])
-    check("client total = sum of their accounts", ranking[0][1] == bank.get_total_balance(alice))
-
-
-    print("14. Transfer queue: 5 good, 3 rejected at once, 2 retried")
-    # a fresh bank and clients: Alice from the sections above is already blocked
-    clock = [datetime(2026, 1, 1, 12, 0)]  # moved by hand to reach postponed transfers
-    tx_bank = Bank(now=lambda: clock[0])
     alice = Client(name="Alice Ivanova", password="alice_pass", DOB="1990-05-10", phone_number="+79001112233", email="alice@example.com")
     bob = Client(name="Bob Smith", password="bob_pass1", DOB="1985-11-20", phone_number="+12025550123", email="bob@example.com")
     for client, password in ((alice, "alice_pass"), (bob, "bob_pass1")):
-        tx_bank.add_client(client)
-        tx_bank.authenticate_client(client.client_id, password)
+        bank.add_client(client)
+        bank.authenticate_client(client.client_id, password)
+    # opened a day before the transfers, so they are not "new" accounts
+    a_main, a_empty, b_main = BankAccount(alice), BankAccount(alice), BankAccount(bob)
+    for client, account in ((alice, a_main), (alice, a_empty), (bob, b_main)):
+        bank.open_account(client, account)
+    bank.deposit(alice, a_main.account_number, 500000)
+    bank.deposit(bob, b_main.account_number, 10000)
+    A, B = a_main.account_number, b_main.account_number
 
-    a_rub, a_usd = BankAccount(alice), BankAccount(alice, currency=Currency.USD)
-    a_frozen, a_closed = BankAccount(alice), BankAccount(alice)
-    b_rub, b_premium = BankAccount(bob), PremiumAccount(bob)
-    for client, account in ((alice, a_rub), (alice, a_usd), (alice, a_frozen), (alice, a_closed),
-                            (bob, b_rub), (bob, b_premium)):
-        tx_bank.open_account(client, account)
-    tx_bank.deposit(alice, a_rub.account_number, 10000)
-    tx_bank.freeze_account(alice, a_frozen.account_number)
-    tx_bank.close_account(alice, a_closed.account_number)
+    def last_event(tx):
+        return [e for e in bank.get_transfer_log() if e.tx_id == tx.id][-1]
 
-    A, B = a_rub.account_number, b_rub.account_number
-    transfers = {
-        # good
-        "RUB -> RUB": tx_bank.transfer(alice, A, B, 1000),
-        "RUB -> USD": tx_bank.transfer(alice, A, a_usd.account_number, 900),
-        "external, fee": tx_bank.transfer(alice, A, "EXT-0001", 2000, external=True),
-        "priority 10": tx_bank.transfer(alice, A, B, 300, priority=10),
-        "premium into overdraft": tx_bank.transfer(bob, b_premium.account_number, B, 500),
-        # rejected at once
-        "recipient does not exist": tx_bank.transfer(alice, A, "NO-SUCH-ACCOUNT", 100),
-        "recipient is closed": tx_bank.transfer(alice, A, a_closed.account_number, 100),
-        "sender is closed": tx_bank.transfer(alice, a_closed.account_number, B, 100),
-        # retried
-        "not enough money": tx_bank.transfer(alice, A, B, 50000),
-        "recipient is frozen": tx_bank.transfer(alice, A, a_frozen.account_number, 100),
-    }
-    label = {tx.id: name for name, tx in transfers.items()}
+    def risk_of(tx):
+        e = last_event(tx)
+        return e.risk_level, e.risk_reasons
 
-    round_number = 1
-    while True:
-        finished = tx_bank.process_transfers()
-        left = tx_bank.pending_transfers()
-        print(f"  round {round_number} at {clock[0]:%H:%M}: finished {len(finished)}, left in queue {len(left)}")
-        if round_number == 1:
-            tx_bank.unfreeze_account(alice, a_frozen.account_number)  # so the frozen-recipient transfer succeeds on retry
-        if not left:
-            break
-        clock[0] = min(tx.scheduled_at for tx in left)  # jump to the next postponed transfer
-        round_number += 1
+    print("1. Normal transfers")
+    clock[0] = datetime(2026, 1, 2, 12, 0)
+    normal = [bank.transfer(alice, A, B, 1000), bank.transfer(alice, A, B, 2000), bank.transfer(bob, B, A, 300)]
+    bank.process_transfers()
+    check("completed with risk LOW", all(tx.status is TransactionStatus.COMPLETED
+                                         and risk_of(tx) == (RiskLevel.LOW, ()) for tx in normal))
 
-    print("  Final statuses:")
-    for name, tx in transfers.items():
-        reason = f" [{tx.failure_reason}]" if tx.failure_reason else ""
-        print(f"    {tx.status.value:9} attempts={tx.attempts}  {name}{reason}")
+    print("2. Large amount")
+    clock[0] = datetime(2026, 1, 2, 14, 0)
+    large = bank.transfer(alice, A, B, 150000)
+    bank.process_transfers()
+    check("completed with risk MEDIUM: large amount",
+          large.status is TransactionStatus.COMPLETED and risk_of(large) == (RiskLevel.MEDIUM, ("large amount",)))
 
-    print("  Processing log:")
-    for entry in tx_bank.get_transfer_log():
-        reason = f" - {entry.reason}" if entry.reason else ""
-        print(f"    {entry.time:%H:%M}  {entry.event:9} attempt {entry.attempt}  {label[entry.tx_id]}{reason}")
+    print("3. Frequent transfers: more than 5 within an hour")
+    clock[0] = datetime(2026, 1, 2, 16, 0)
+    burst = [bank.transfer(bob, B, A, 10) for _ in range(6)]
+    bank.process_transfers()
+    check("completed with risk MEDIUM: frequent transfers",
+          all(tx.status is TransactionStatus.COMPLETED
+              and risk_of(tx) == (RiskLevel.MEDIUM, ("frequent transfers",)) for tx in burst))
 
-    statuses = [tx.status for tx in transfers.values()]
-    check("6 completed (5 good + frozen one after retry)", statuses.count(TransactionStatus.COMPLETED) == 6)
-    check("4 failed (3 at once + not enough money after retries)", statuses.count(TransactionStatus.FAILED) == 4)
-    check("priority transfer was processed first", tx_bank.get_transfer_log()[0].tx_id == transfers["priority 10"].id)
-    check("RUB -> USD converted: 900 / 90 = 10 USD", a_usd.get_balance() == 10)
-    check("external fee is 50 RUB minimum", transfers["external, fee"].fee == 50)
-    check("sender paid: 10000 - 1000 - 900 - 2050 - 300 - 100 = 5650", a_rub.get_balance() == 5650)
-    check("premium went into the red (500 + own fee 10)", b_premium.get_balance() == -510)
+    print("4. Transfer to an account opened less than a day ago")
+    clock[0] = datetime(2026, 1, 2, 18, 0)
+    b_new = BankAccount(bob)
+    bank.open_account(bob, b_new)
+    to_new = bank.transfer(alice, A, b_new.account_number, 500)
+    bank.process_transfers()
+    check("completed with risk MEDIUM: new recipient account",
+          to_new.status is TransactionStatus.COMPLETED
+          and risk_of(to_new) == (RiskLevel.MEDIUM, ("new recipient account",)))
 
-    print("15. Transfers and client blocking")
-    expect_error("transfer from someone else's account", lambda: tx_bank.transfer(bob, A, B, 10))
-    queued = tx_bank.transfer(alice, A, B, 10, scheduled_at=clock[0] + timedelta(hours=1))
-    alice.client_status = ClientStatus.BLOCKED  # blocked while the transfer waits in the queue
-    expect_error("blocked client creates a transfer", lambda: tx_bank.transfer(alice, A, B, 10))
-    clock[0] += timedelta(hours=1)
-    tx_bank.process_transfers()
-    check("transfer queued before the block fails at execution", queued.status is TransactionStatus.FAILED)
-    check("money stayed on the account", a_rub.get_balance() == 5650)
+    print("5. Transfer after a night attempt")
+    clock[0] = datetime(2026, 1, 3, 3, 0)
+    expect_error("transfer at 03:00", lambda: bank.transfer(bob, B, A, 100))
+    clock[0] = datetime(2026, 1, 3, 6, 0)
+    after_night = bank.transfer(bob, B, A, 100)
+    bank.process_transfers()
+    check("completed with risk MEDIUM: night attempts",
+          after_night.status is TransactionStatus.COMPLETED
+          and risk_of(after_night) == (RiskLevel.MEDIUM, ("night attempts",)))
+
+    print("6. Two rules at once: risk HIGH, the transfer is blocked")
+    clock[0] = datetime(2026, 1, 3, 8, 0)
+    balances_before = (a_main.get_balance(), b_main.get_balance(), b_new.get_balance())
+    blocked_new = bank.transfer(alice, A, b_new.account_number, 200000)
+    blocked_night = bank.transfer(bob, B, A, 120000)
+    bank.process_transfers()
+    for tx, reasons in ((blocked_new, ("large amount", "new recipient account")),
+                        (blocked_night, ("large amount", "night attempts"))):
+        check(f"blocked: {' + '.join(reasons)}",
+              tx.status is TransactionStatus.FAILED and last_event(tx).action == "TRANSFER_BLOCKED"
+              and risk_of(tx) == (RiskLevel.HIGH, reasons))
+        check("  not retried", tx.attempts == 1 and tx not in bank.pending_transfers())
+    check("blocked transfers moved no money",
+          (a_main.get_balance(), b_main.get_balance(), b_new.get_balance()) == balances_before)
+
+    print("7. Errors for the statistics")
+    clock[0] = datetime(2026, 1, 3, 10, 0)
+    bank.authenticate_client(bob.client_id, "wrong")
+    lost = bank.transfer(alice, A, "NO-SUCH-ACCOUNT", 100)
+    no_money = bank.transfer(alice, a_empty.account_number, B, 100)  # postponed twice, then fails
+    bank.process_transfers()
+    while bank.pending_transfers():
+        clock[0] = min(tx.scheduled_at for tx in bank.pending_transfers())
+        bank.process_transfers()
+    check("unknown recipient fails at once", lost.status is TransactionStatus.FAILED and lost.attempts == 1)
+    check("not enough money fails after 3 attempts",
+          no_money.status is TransactionStatus.FAILED and no_money.attempts == 3)
+
+    report = AuditReport(bank.audit_log)
+
+    print("8. Report: suspicious operations (WARNING and above)")
+    suspicious = report.suspicious_operations()
+    for r in suspicious:
+        risk = f" risk={r['risk']}{r['risk_reasons']}" if r["risk"] else ""
+        print(f"  {r['time']:%m-%d %H:%M} {r['level']:<8} {r['action']:<18} {'OK' if r['success'] else 'FAIL':<4} "
+              f"client={r['client_id']} amount={r['amount']}{risk} {r['message']}")
+    ids = {r["tx_id"] for r in suspicious}
+    check("only WARNING and above", all(r["level"] in ("WARNING", "CRITICAL") for r in suspicious))
+    check("risky and blocked transfers are in the report",
+          {large.id, to_new.id, after_night.id, blocked_new.id, blocked_night.id} | {tx.id for tx in burst} <= ids)
+    check("normal transfers are not in the report", not ids & {tx.id for tx in normal})
+
+    print("9. Report: risk profile of Bob")
+    profile = report.client_risk_profile(bob.client_id)
+    for key, value in profile.items():
+        if key != "suspicious_operations":
+            print(f"  {key}: {value}")
+    check("9 transfers: 1 LOW, 7 MEDIUM, 1 HIGH",
+          profile["transfers"] == 9 and profile["risk_counts"] == {"LOW": 1, "MEDIUM": 7, "HIGH": 1})
+    check("overall risk is HIGH (the worst transfer)", profile["risk_level"] == "HIGH")
+    check("rules: frequent x6, night x2, large x1",
+          profile["rules"] == {"frequent transfers": 6, "night attempts": 2, "large amount": 1})
+    check("1 blocked transfer, 1 failed login, 1 night attempt",
+          (profile["blocked_transfers"], profile["failed_logins"], profile["night_attempts"]) == (1, 1, 1))
+    check("suspicious operations are only Bob's",
+          all(r["client_id"] == bob.client_id for r in profile["suspicious_operations"]))
+
+    print("10. Report: error statistics")
+    stats = report.error_stats()
+    print(f"  events: {stats['events_total']}, errors: {stats['errors_total']} (share {stats['error_share']})")
+    for r in stats["errors"]:
+        print(f"  {r['count']:>3}  {r['share']:<6} {r['action']:<18} {r['error']}")
+    check("8 errors: night attempt, 2 blocked, wrong password, unknown recipient, 2 postponed, gave up",
+          stats["errors_total"] == 8 == sum(r["count"] for r in stats["errors"]))
+    check("postponed transfers are counted",
+          any(r["action"] == "TRANSFER_POSTPONED" and r["count"] == 2 for r in stats["errors"]))
+
 
 if __name__ == "__main__":
     main()
