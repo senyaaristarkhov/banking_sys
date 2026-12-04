@@ -379,7 +379,11 @@ class TransactionProcessor:
             self._fail(tx, str(e), risk)
         else:
             tx.complete(self._now())
-            self._write_log(tx, "completed", risk=risk)
+            # only a completed transfer moves money: the other events have no balances
+            recipient = self._bank.find_account(tx.recipient)  # None for an external recipient
+            self._write_log(tx, "completed", risk=risk,
+                            balance_after=self._get_account(tx.sender).get_balance(),
+                            counterparty_balance_after=recipient.get_balance() if recipient is not None else None)
 
     def _execute(self, tx: Transaction):
         sender = self._get_account(tx.sender)
@@ -440,13 +444,16 @@ class TransactionProcessor:
         sender = self._bank.find_account(tx.sender)
         return sender.client.client_id if sender is not None else None
 
-    def _write_log(self, tx: Transaction, event: str, reason: str = "", risk: RiskAssessment | None = None):
+    def _write_log(self, tx: Transaction, event: str, reason: str = "", risk: RiskAssessment | None = None,
+                   balance_after=None, counterparty_balance_after=None):
         action, level, success = self.LOG_EVENTS[event]
         if risk is not None:
             level = max(level, self.RISK_IMPORTANCE[risk.level])
         self._audit.log(action, level, message=reason, client_id=self._client_id(tx),
                         account_number=tx.sender, counterparty_account=tx.recipient,
-                        amount=tx.amount, currency=tx.currency, fee=tx.fee, tx_id=tx.id, attempt=tx.attempts,
+                        amount=tx.amount, currency=tx.currency, fee=tx.fee,
+                        balance_after=balance_after, counterparty_balance_after=counterparty_balance_after,
+                        tx_id=tx.id, attempt=tx.attempts,
                         risk_level=risk.level if risk is not None else None,
                         risk_reasons=risk.reasons if risk is not None else (),
                         success=success, timestamp=self._now())

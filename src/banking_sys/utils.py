@@ -3,8 +3,10 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from decimal import Decimal, ROUND_HALF_UP
 import uuid
+import json
 from collections import Counter
 from datetime import datetime
+from pathlib import Path
 
 # Status of the account
 
@@ -270,7 +272,9 @@ class AuditEvent:
             currency=None,                     # Currency | None
             counterparty_currency=None,        # Currency | None, for a transfer: the recipient's currency
             fee=None,                          # Decimal | None, transfer fee in `currency`
-            tx_id=None,                       # str | None, links all events of one transfer
+            balance_after=None,                # Decimal | None, balance of account_number after the operation
+            counterparty_balance_after=None,   # Decimal | None, balance of counterparty_account after it
+            tx_id=None,                      # str | None, links all events of one transfer
             attempt=None,                      # int | None, execution attempt of the transfer
             risk_level=None,                   # RiskLevel | None, set for analyzed transfers
             risk_reasons=(),                   # tuple[str, ...], names of the risk rules that fired
@@ -289,6 +293,10 @@ class AuditEvent:
     currency: Currency | None = None
     counterparty_currency : Currency | None = None
     fee: Decimal | None = None       # transfer fee, in `currency`
+    # balances after the operation, each in its own account's currency; set only when money moved.
+    # The journal alone can't rebuild them: an account's own fees (premium) and conversions aren't logged
+    balance_after: Decimal | None = None               # of account_number
+    counterparty_balance_after: Decimal | None = None  # of counterparty_account (a transfer recipient)
     tx_id: str | None = None         # links all events of one transfer: created -> postponed -> completed/failed
     attempt: int | None = None       # execution attempt of the transfer
     risk_level: RiskLevel | None = None  # set by the transfer processor from RiskAnalyzer
@@ -303,6 +311,63 @@ class AuditEvent:
         # one naming style for every action; frozen forbids normal assignment, so object.__setattr__ is used
         object.__setattr__(self, "action", self.action.upper())
 
+    # --- JSON: one event = one flat dict of strings, numbers and lists ---
+
+    def to_dict(self) -> dict:
+        """Money as a string, so Decimal keeps every digit; enums by name; time in ISO format."""
+        return {
+            "event_id": self.event_id,
+            "timestamp": self.timestamp.isoformat(),
+            "action": self.action,
+            "level": self.level.name,
+            "message": self.message,
+            "client_id": self.client_id,
+            "account_number": self.account_number,
+            "counterparty_account": self.counterparty_account,
+            "amount": None if self.amount is None else str(self.amount),
+            "currency": None if self.currency is None else self.currency.value,
+            "counterparty_currency": None if self.counterparty_currency is None else self.counterparty_currency.value,
+            "fee": None if self.fee is None else str(self.fee),
+            "balance_after": None if self.balance_after is None else str(self.balance_after),
+            "counterparty_balance_after": (None if self.counterparty_balance_after is None
+                                           else str(self.counterparty_balance_after)),
+            "tx_id": self.tx_id,
+            "attempt": self.attempt,
+            "risk_level": None if self.risk_level is None else self.risk_level.name,
+            "risk_reasons": list(self.risk_reasons),
+            "success": self.success,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "AuditEvent":
+        """The reverse of to_dict(): from_dict(e.to_dict()) == e."""
+        def optional(key, convert_value):
+            value = data.get(key)
+            return None if value is None else convert_value(value)
+
+        return cls(
+            action=data["action"],
+            level=ImportanceLevels[data["level"]],
+            message=data.get("message", ""),
+            client_id=data.get("client_id"),
+            account_number=data.get("account_number"),
+            counterparty_account=data.get("counterparty_account"),
+            amount=optional("amount", Decimal),
+            currency=optional("currency", Currency),
+            counterparty_currency=optional("counterparty_currency", Currency),
+            fee=optional("fee", Decimal),
+            # files written before these fields existed have no such keys: optional() gives None
+            balance_after=optional("balance_after", Decimal),
+            counterparty_balance_after=optional("counterparty_balance_after", Decimal),
+            tx_id=data.get("tx_id"),
+            attempt=data.get("attempt"),
+            risk_level=optional("risk_level", lambda name: RiskLevel[name]),
+            risk_reasons=tuple(data.get("risk_reasons", ())),
+            success=data.get("success", True),
+            timestamp=datetime.fromisoformat(data["timestamp"]),
+            event_id=data["event_id"],
+        )
+
     def __str__(self) -> str:
         status = "OK" if self.success else "FAIL"
         who = self.client_id or "-"
@@ -315,6 +380,9 @@ class AuditEvent:
             parts.append(f"amount={self.amount}" + (f" {self.currency.value}" if self.currency else ""))
         if self.fee:
             parts.append(f"fee={self.fee}")
+        if self.balance_after is not None:
+            parts.append(f"balance={self.balance_after}"
+                         + (f"/{self.counterparty_balance_after}" if self.counterparty_balance_after is not None else ""))
         if self.tx_id:
             parts.append(f"tx={self.tx_id}" + (f" attempt={self.attempt}" if self.attempt else ""))
         if self.risk_level is not None:
@@ -332,21 +400,82 @@ def is_night_attempt(event: AuditEvent) -> bool:
 
 
 class AuditLog:
-    """Append-only journal of events: entries can be added and read, but not changed or deleted."""
+    """Append-only journal of events: entries can be added and read, but not changed or deleted.
 
-    def __init__(self):
+    Kept in memory and, if a path is given, in a JSON Lines file as well: one event per line,
+    appended as soon as the event is added, so nothing is lost when the program stops.
+    A file that already exists is read first: the journal goes on where the last run stopped."""
+
+    def __init__(self, path: str | Path | None = None):
         self._events: list[AuditEvent] = []
+        self._path = Path(path) if path is not None else None
+        if self._path is not None:
+            if self._path.exists():
+                self._events = self.read_file(self._path)
+            else:
+                self._path.parent.mkdir(parents=True, exist_ok=True)
+
+    @property
+    def path(self) -> Path | None:
+        return self._path
 
     def add_event(self, event: AuditEvent) -> AuditEvent:
         if not isinstance(event, AuditEvent):
             raise InvalidOperationError("Event must be an AuditEvent instance.")
+        if self._path is not None:
+            # the file first: if writing fails, memory and file still hold the same events
+            self._append_to_file(self._path, event)
         self._events.append(event)
         return event
+
+    # --- file ---
+
+    @staticmethod
+    def _append_to_file(path: Path, event: AuditEvent):
+        with path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(event.to_dict(), ensure_ascii=False) + "\n")
+
+    @staticmethod
+    def read_file(path: str | Path) -> list[AuditEvent]:
+        """Events from a JSON Lines file. A broken line is an error with its number, not silently skipped."""
+        events = []
+        with Path(path).open(encoding="utf-8") as f:
+            for number, line in enumerate(f, start=1):
+                if not line.strip():
+                    continue
+                try:
+                    events.append(AuditEvent.from_dict(json.loads(line)))
+                except (ValueError, KeyError, TypeError) as e:
+                    raise InvalidOperationError(f"{path}, line {number}: broken audit record ({e}).") from None
+        return events
+
+    @classmethod
+    def load(cls, path: str | Path) -> "AuditLog":
+        """A journal read from a file, for reports only: new events are kept in memory, the file is not touched."""
+        return cls.from_events(cls.read_file(path))
+
+    @classmethod
+    def from_events(cls, events) -> "AuditLog":
+        """An in-memory journal of the given events, e.g. of one period: AuditReport can then work on it."""
+        log = cls()
+        for event in events:
+            log.add_event(event)
+        return log
+
+    def save(self, path: str | Path) -> Path:
+        """Write the whole journal to a file (overwriting it), e.g. to export an in-memory journal."""
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("w", encoding="utf-8") as f:
+            for event in self._events:
+                f.write(json.dumps(event.to_dict(), ensure_ascii=False) + "\n")
+        return path
 
     def log(self, action: str, level: ImportanceLevels = ImportanceLevels.INFO, *,
             message: str = "", client_id: str | None = None,
             account_number: str | None = None, counterparty_account: str | None = None,
             amount: Decimal | None = None, currency: Currency | None = None, fee: Decimal | None = None,
+            balance_after: Decimal | None = None, counterparty_balance_after: Decimal | None = None,
             tx_id: str | None = None, attempt: int | None = None, risk_level: RiskLevel | None = None,
             risk_reasons: tuple[str, ...] = (), success: bool = True, timestamp: datetime | None = None) -> AuditEvent:
         """Shortcut: build an AuditEvent and add it in one call.
@@ -354,7 +483,9 @@ class AuditLog:
         return self.add_event(AuditEvent(
             action=action, level=level, message=message, client_id=client_id,
             account_number=account_number, counterparty_account=counterparty_account,
-            amount=amount, currency=currency, fee=fee, tx_id=tx_id, attempt=attempt, risk_level=risk_level,
+            amount=amount, currency=currency, fee=fee,
+            balance_after=balance_after, counterparty_balance_after=counterparty_balance_after,
+            tx_id=tx_id, attempt=attempt, risk_level=risk_level,
             risk_reasons=tuple(risk_reasons),
             success=success,
             timestamp=timestamp if timestamp is not None else datetime.now()))

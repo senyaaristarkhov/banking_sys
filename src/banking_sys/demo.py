@@ -1,18 +1,27 @@
-"""Day 6: the whole banking system in action.
+"""Days 6-7: the whole banking system in action, then its reports.
 
 One simulated period on a hand-moved clock:
   setup (day 0)  -> clients, accounts, deposits
   day 1          -> normal transfers, errors, a burst of frequent transfers, large / new-account transfers
   night          -> a rejected night attempt, a scheduled transfer moved to the morning
   day 2          -> dangerous transfers are blocked, the queue is drained
-then user scenarios and reports.
+then user scenarios, statistics, the audit file and (day 7) the reports with charts.
 """
+import json
+import shutil
 from datetime import datetime
 from decimal import Decimal
+from pathlib import Path
 
 from main import Bank, SavingsAccount, PremiumAccount, InvestmentAccount
 from models import TransactionStatus
-from utils import AccountError, AuditReport, Currency
+from reports import ReportBuilder
+from utils import AccountError, AuditLog, AuditReport, Currency
+
+# the journal is kept in memory and in this file; banking_sys/logs/ is next to src/
+AUDIT_FILE = Path(__file__).resolve().parents[2] / "logs" / "audit_demo.jsonl"
+# day 7 reports: txt, json, csv and png charts, one folder per report
+REPORTS_DIR = Path(__file__).resolve().parents[2] / "reports"
 
 MARKS = {  # how each transfer event is shown in the log
     "TRANSFER_CREATED": "[queue] ",
@@ -44,7 +53,9 @@ def check(description, condition):
 
 def main():
     clock = FakeClock(datetime(2026, 2, 27, 10, 0))  # two days before the transfers
-    bank = Bank(now=clock.now)
+    # a fresh file on every run: an existing one would be loaded and the demo would continue the old journal
+    AUDIT_FILE.unlink(missing_ok=True)
+    bank = Bank(now=clock.now, audit_path=AUDIT_FILE)
     report = AuditReport(bank.audit_log)
 
     # ------------------------------------------------------------------ setup
@@ -241,6 +252,55 @@ def main():
 
     total_end = bank.get_total_balance()
     print(f"\nTotal bank balance: {total_end} RUB (at start {total_start} RUB)")
+
+    # ------------------------------------------------------------------ audit file
+    print("\n=== Audit file ===")
+    lines = AUDIT_FILE.read_text(encoding="utf-8").splitlines()
+    print(f"  {AUDIT_FILE}")
+    print(f"  {len(lines)} lines, {AUDIT_FILE.stat().st_size} bytes; a blocked transfer as it is stored:")
+    blocked_line = next(line for line in lines if '"TRANSFER_BLOCKED"' in line)
+    print("    " + json.dumps(json.loads(blocked_line), ensure_ascii=False, indent=2).replace("\n", "\n    "))
+
+    print("\n  Read back, as after a restart of the program:")
+    loaded = AuditLog.load(AUDIT_FILE)
+    check(f"every event is in the file ({len(loaded)} of {len(bank.audit_log)})",
+          len(loaded) == len(bank.audit_log) == len(lines))
+    check("events read back are equal to the ones in memory (amounts, time, risk)",
+          loaded.events == bank.audit_log.events)
+    loaded_report = AuditReport(loaded)
+    check("reports from the file are the same as from memory",
+          loaded_report.transaction_stats() == stats and loaded_report.error_stats() == errors_report
+          and loaded_report.client_risk_profile(evlampi.client_id) == profile)
+    restarted = Bank(now=clock.now, audit_path=AUDIT_FILE)  # a new bank on the same file goes on with the journal
+    check("a bank started on the same file continues the journal",
+          restarted.audit_log.events == bank.audit_log.events)
+
+    # ------------------------------------------------------------------ day 7: reports and charts
+    print("\n=== Reports (day 7) ===")
+    # client ids are new on every run, so old client folders would pile up: start from an empty folder
+    shutil.rmtree(REPORTS_DIR, ignore_errors=True)
+    builder = ReportBuilder(bank, REPORTS_DIR)
+
+    print("\n" + builder.risk_report().to_text())
+
+    day1 = builder.bank_report(start=datetime(2026, 3, 1, 0, 0), end=datetime(2026, 3, 1, 23, 59))
+    overview, transfers = day1.overview(), day1.transactions()
+    print(f"\nBank report for one day ({day1.period_label()}):")
+    print(f"    balance at the end of the day: {overview['total_balance_rub']} RUB")
+    print(f"    transfers: {transfers['by_outcome']}, volume {transfers['volume_rub']} RUB")
+
+    dmitry_report = builder.client_report(dmitry)
+    print(f"\n{dmitry.name}: place {dmitry_report.ranking()['place']} of {dmitry_report.ranking()['of']}, "
+          f"{len(dmitry_report.operations())} operations")
+
+    paths = builder.export_all()
+    print(f"\nFiles written to {REPORTS_DIR}:")
+    for folder in sorted({p.parent for p in paths if p.parent.name != "charts"}):
+        files = [p for p in paths if folder in (p.parent, p.parent.parent)]
+        kinds = ", ".join(f"{sum(p.suffix == ext for p in files)} {ext[1:]}" for ext in (".txt", ".json", ".csv", ".png"))
+        print(f"    {folder.name + '/':<18} {kinds}")
+    check("every file exists and is not empty", all(p.exists() and p.stat().st_size > 0 for p in paths))
+    check("bank report total = bank total", builder.bank_report().overview()["total_balance_rub"] == total_end)
 
   
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
 from decimal import Decimal
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Callable
 from enum import Enum
 from dataclasses import dataclass
@@ -319,10 +320,11 @@ class InvestmentAccount(BankAccount):
 class Bank:
     LARGE_AMOUNT = Decimal("100000")
 
-    def __init__(self, now: Callable[[], datetime] = datetime.now):
+    def __init__(self, now: Callable[[], datetime] = datetime.now, audit_path: str | Path | None = None):
+        """audit_path: JSON Lines file the journal is saved to as well; None keeps it in memory only."""
         self._clients: dict[str, Client] = {}
         self._accounts: dict[str, AbstractAccount] = {}
-        self._log = AuditLog()  # one journal for the bank and the transfer processor
+        self._log = AuditLog(audit_path)  # one journal for the bank and the transfer processor
         self._now = now  # replaceable in tests to simulate night time
         self._queue = TransactionQueue(now=now)
         self._processor = TransactionProcessor(self, now=now, audit=self._log)
@@ -330,7 +332,7 @@ class Bank:
     # --- journal ---
 
     def _record(self, operation, client_id, account_number=None, amount=None, success=True, reason="", *,
-                level=None, counterparty_account=None, currency=None, tx_id=None):
+                level=None, counterparty_account=None, currency=None, tx_id=None, balance_after=None):
         """A record with a reason is suspicious (WARNING), a plain one is INFO, unless level is given.
         The time comes from the bank's clock, so tests can move it."""
         if level is None:
@@ -338,7 +340,7 @@ class Bank:
         self._log.log(operation, level, message=reason, client_id=client_id,
                       account_number=account_number, counterparty_account=counterparty_account,
                       amount=amount, currency=currency, tx_id=tx_id, success=success,
-                      timestamp=self._now())
+                      balance_after=balance_after, timestamp=self._now())
 
     @property
     def audit_log(self) -> AuditLog:
@@ -428,7 +430,9 @@ class Bank:
             raise InvalidOperationError("Account with this number already exists.")
         client.add_account_number(account.account_number)  # may raise: bank is not touched yet
         self._accounts[account.account_number] = account
-        self._record("open_account", client.client_id, account.account_number)
+        # the starting point of the account's balance history
+        self._record("open_account", client.client_id, account.account_number,
+                     balance_after=account.get_balance())
 
     def create_account(self, client: Client, account_type: type[BankAccount] = BankAccount, *,
                        currency: Currency = Currency.RUB, **options) -> BankAccount:
@@ -491,15 +495,18 @@ class Bank:
         account = self._get_account(client, account_number)
         account.deposit(amount)
         self._record("deposit", client.client_id, account_number, amount,
-                     reason="large amount" if amount >= self.LARGE_AMOUNT else "")
+                     reason="large amount" if amount >= self.LARGE_AMOUNT else "",
+                     balance_after=account.get_balance())
 
     def withdraw(self, client: Client, account_number: str, amount: Decimal):
         self._check_client(client)
         self._check_not_night("withdraw", client, account_number, amount)
         account = self._get_account(client, account_number)
         account.withdraw(amount)
+        # balance_after includes the account's own fee (premium), which amount doesn't show
         self._record("withdraw", client.client_id, account_number, amount,
-                     reason="large amount" if amount >= self.LARGE_AMOUNT else "")
+                     reason="large amount" if amount >= self.LARGE_AMOUNT else "",
+                     balance_after=account.get_balance())
 
     # --- transfers: go through the queue and the processor ---
 

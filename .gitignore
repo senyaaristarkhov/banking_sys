@@ -8,3 +8,9 @@ wheels/
 
 # Virtual environments
 .venv
+
+# Audit journals written by the demo
+logs/
+
+# Reports written by the demo
+reports/
